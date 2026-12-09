@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VoxScribe – Real-time Hindi + English Speech to Text</title>
+<style>
+:root{--bg:#f6f7fb;--card:#fff;--text:#1b1e27;--muted:#6b7280;--accent:#4f46e5;--danger:#dc2626;--ok:#16a34a;--border:#e5e7eb}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1117;--card:#181b24;--text:#e8eaf0;--muted:#9aa3b2;--border:#2a2f3c}}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans Devanagari",sans-serif;background:var(--bg);color:var(--text)}
+header{padding:18px 20px;border-bottom:1px solid var(--border);background:var(--card)}
+header h1{margin:0;font-size:20px} header p{margin:4px 0 0;color:var(--muted);font-size:13px}
+main{max-width:980px;margin:0 auto;padding:16px;display:grid;gap:16px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+select,input,textarea,button{font:inherit;color:inherit;border:1px solid var(--border);background:var(--bg);border-radius:10px;padding:9px 12px}
+textarea{width:100%;min-height:90px}
+button{cursor:pointer;background:var(--card)} button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.rec{background:var(--danger);border-color:var(--danger);color:#fff}
+button.danger{color:var(--danger)} button:disabled{opacity:.5;cursor:not-allowed}
+#live{min-height:110px;font-size:20px;line-height:1.6;padding:12px;border-radius:10px;border:1px dashed var(--border);margin-top:12px;white-space:pre-wrap}
+#live .partial{color:var(--muted)}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--muted);display:inline-block}
+.dot.on{background:var(--danger);animation:p 1s infinite} @keyframes p{50%{opacity:.3}}
+.meter{height:6px;flex:1;min-width:80px;background:var(--border);border-radius:4px;overflow:hidden}
+.meter i{display:block;height:100%;width:0;background:var(--ok);transition:width .08s}
+.item{border-top:1px solid var(--border);padding:12px 0}
+.item:first-child{border-top:0}
+.item h3{margin:0 0 4px;font-size:15px}
+.meta{color:var(--muted);font-size:12px;margin-bottom:6px}
+.text{white-space:pre-wrap;line-height:1.55}
+.badge{font-size:11px;border:1px solid var(--border);padding:1px 8px;border-radius:99px;margin-left:6px}
+.status{font-size:13px;color:var(--muted)}
+.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#111;color:#fff;padding:10px 16px;border-radius:10px;opacity:0;transition:.25s;pointer-events:none}
+.toast.show{opacity:.95}
+</style>
+</head>
+<body>
+<header>
+  <h1>🎙️ VoxScribe</h1>
+  <p>Real-time multilingual (Hindi + English) speech to text · faster-whisper · FastAPI · SQL database</p>
+</header>
+<main>
+  <section class="card">
+    <div class="row">
+      <select id="lang" title="Language mode">
+        <option value="hinglish">Hinglish (Hindi + English mix)</option>
+        <option value="auto">Auto-detect</option>
+        <option value="en">English only</option>
+        <option value="hi">Hindi only</option>
+      </select>
+      <button id="btn" class="primary">● Start recording</button>
+      <span class="dot" id="dot"></span><span class="status" id="status">Idle</span>
+      <div class="meter"><i id="level"></i></div>
+    </div>
+    <div id="live"><span class="partial">Press start and speak, e.g. “Aaj meeting ka time kya hai, please share the update.”</span></div>
+    <div class="status" style="margin-top:8px">Each recording is saved automatically to the database when you stop. Needs HTTPS or localhost for microphone access.</div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0;font-size:17px">Transcription history <span class="badge" id="count">0</span></h2>
+      <div class="row">
+        <input id="search" placeholder="Search…">
+        <button id="newBtn">＋ New (manual)</button>
+      </div>
+    </div>
+    <div id="list"></div>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const api = "/api/transcriptions";
+let ws, ctx, stream, node, recording = false, startedAt = 0;
+let finals = [], partial = "", detected = "";
+
+const toast = (m) => { const t = $("#toast"); t.textContent = m; t.classList.add("show"); setTimeout(() => t.classList.remove("show"), 2200); };
+const esc = (s) => s.replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function renderLive() {
+  const f = esc(finals.join(" "));
+  const p = partial ? `<span class="partial"> ${esc(partial)}</span>` : "";
+  $("#live").innerHTML = (f || p) ? f + p : `<span class="partial">Listening…</span>`;
+}
+
+async function start() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+  } catch (e) { return toast("Microphone permission denied / unavailable"); }
+  finals = []; partial = ""; detected = "";
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws/transcribe?lang=${$("#lang").value}`);
+  ws.binaryType = "arraybuffer";
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.type === "partial") { partial = m.text; }
+    else if (m.type === "final") { finals.push(m.text); partial = ""; detected = m.language || detected; }
+    else if (m.type === "flushed") { ws.__flushed && ws.__flushed(); }
+    renderLive();
+  };
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; }).catch(() => toast("Could not connect to server"));
+  ctx = new AudioContext();
+  await ctx.audioWorklet.addModule("/static/worklet.js");
+  const src = ctx.createMediaStreamSource(stream);
+  node = new AudioWorkletNode(ctx, "pcm-processor");
+  node.port.onmessage = (e) => {
+    if (ws.readyState === 1) ws.send(e.data);
+    const a = new Int16Array(e.data); let s = 0;
+    for (let i = 0; i < a.length; i += 8) s += (a[i] / 32768) ** 2;
+    $("#level").style.width = Math.min(100, Math.sqrt(s / (a.length / 8)) * 600) + "%";
+  };
+  src.connect(node);
+  recording = true; startedAt = Date.now();
+  $("#btn").textContent = "■ Stop & save"; $("#btn").className = "rec";
+  $("#dot").classList.add("on"); $("#status").textContent = "Listening…";
+  renderLive();
+}
+
+async function stop() {
+  recording = false;
+  $("#status").textContent = "Finalising…";
+  stream.getTracks().forEach(t => t.stop());
+  node.disconnect(); await ctx.close();
+  await new Promise((res) => {           // ask server to finalise the last utterance
+    const t = setTimeout(res, 8000);
+    ws.__flushed = () => { clearTimeout(t); res(); };
+    try { ws.send(JSON.stringify({ type: "flush" })); } catch { res(); }
+  });
+  ws.close();
+  const text = (finals.join(" ") + (partial ? " " + partial : "")).trim();
+  $("#btn").textContent = "● Start recording"; $("#btn").className = "primary";
+  $("#dot").classList.remove("on"); $("#level").style.width = "0"; $("#status").textContent = "Idle";
+  if (!text) return toast("Nothing was transcribed");
+  const body = { title: "Recording " + new Date().toLocaleString(), text, language: detected || $("#lang").value, duration_sec: (Date.now() - startedAt) / 1000 };
+  const r = await fetch(api, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  toast(r.ok ? "Saved to database ✓" : "Save failed"); load();
+}
+
+$("#btn").onclick = () => recording ? stop() : start();
+
+// ------------------------- dashboard (CRUD) -------------------------
+async function load() {
+  const q = $("#search").value.trim();
+  const r = await fetch(api + (q ? "?q=" + encodeURIComponent(q) : ""));
+  const { total, items } = await r.json();
+  $("#count").textContent = total;
+  $("#list").innerHTML = items.length ? items.map(row).join("") : `<p class="status">No transcriptions yet.</p>`;
+}
+
+const row = (t) => `
+<div class="item" id="i${t.id}">
+  <h3>${esc(t.title)}<span class="badge">${esc(t.language)}</span></h3>
+  <div class="meta">${new Date(t.created_at).toLocaleString()} · ${t.duration_sec.toFixed(1)}s · id ${t.id}</div>
+  <div class="text">${esc(t.text)}</div>
+  <div class="row" style="margin-top:8px">
+    <button onclick="speak(${t.id})">🔊 Listen</button>
+    <button onclick="copyT(${t.id})">Copy</button>
+    <button onclick="edit(${t.id})">Edit</button>
+    <button class="danger" onclick="del(${t.id})">Delete</button>
+  </div>
+</div>`;
+
+async function get(id) { return (await fetch(`${api}/${id}`)).json(); }
+async function speak(id) {   // Text-to-Speech via the browser's built-in engine
+  const t = await get(id); speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(t.text);
+  u.lang = /[\u0900-\u097F]/.test(t.text) ? "hi-IN" : "en-IN"; speechSynthesis.speak(u);
+}
+async function copyT(id) { await navigator.clipboard.writeText((await get(id)).text); toast("Copied"); }
+async function edit(id) {
+  const t = await get(id);
+  $("#i" + id).innerHTML = `
+    <input id="et${id}" value="${esc(t.title)}" style="width:100%;margin-bottom:8px">
+    <textarea id="ex${id}">${esc(t.text)}</textarea>
+    <div class="row" style="margin-top:8px"><button class="primary" onclick="saveEdit(${id})">Save</button><button onclick="load()">Cancel</button></div>`;
+}
+async function saveEdit(id) {
+  const body = { title: $("#et" + id).value, text: $("#ex" + id).value };
+  const r = await fetch(`${api}/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  toast(r.ok ? "Updated ✓" : "Update failed"); load();
+}
+async function del(id) {
+  if (!confirm("Delete this transcription?")) return;
+  await fetch(`${api}/${id}`, { method: "DELETE" }); toast("Deleted"); load();
+}
+$("#newBtn").onclick = async () => {
+  const text = prompt("Enter text for a manual entry:"); if (!text) return;
+  await fetch(api, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: "Manual entry", text, language: "manual" }) });
+  load();
+};
+let timer; $("#search").oninput = () => { clearTimeout(timer); timer = setTimeout(load, 250); };
+load();
+</script>
+</body>
+</html>
